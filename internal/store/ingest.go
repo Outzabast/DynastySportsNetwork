@@ -638,50 +638,16 @@ func (in *ingest) write(ctx context.Context) error {
 	}
 
 	// Games, box scores and scoring summaries.
-	var games, plays [][]any
-	for _, g := range snap.Games {
-		var hb, ab []byte
-		if g.HomeBox != nil {
-			hb, ab = js(g.HomeBox), js(g.AwayBox)
-		}
-		games = append(games, []any{b, g.SeasonIndex, g.Row, g.Week, g.WeekType, g.Status, g.Played, g.HomeTeamID, g.AwayTeamID, g.HomeScore, g.AwayScore,
-			i32s(g.HomeQuarters), i32s(g.AwayQuarters), g.HomeOT, g.AwayOT, g.Overtime, g.Simmed, g.Month, g.Day, g.DayOfWeek, g.TimeOfDay, g.Network,
-			g.Attendance, g.Temperature, g.Weather, g.Wind, g.WindSpeed, g.Stadium, g.BowlName, g.GameOfWeek, g.GameType, hb, ab, sid, sid})
-		for _, p := range g.ScoringPlays {
-			parts := []map[string]any{}
-			for _, sc := range p.Participants {
-				m := map[string]any{"stats": sc.Stats}
-				if id, ok := in.persons[sc.PlayerRow]; ok {
-					m["personId"] = id
-				}
-				parts = append(parts, m)
-			}
-			plays = append(plays, []any{b, g.SeasonIndex, g.Row, p.Seq, p.Quarter, p.ClockSec, p.HomeScore, p.AwayScore, p.HomePrev, p.AwayPrev,
-				p.Conversion, p.ScoringTeam, js(parts), sid})
-		}
-	}
-	if err := upsert(ctx, tx, "game", []string{"branch_id", "season_index", "game_row", "week", "week_type", "status", "played", "home_team", "away_team",
-		"home_score", "away_score", "home_quarters", "away_quarters", "home_ot", "away_ot", "overtime", "simmed", "month", "day", "day_of_week", "time_of_day",
-		"network", "attendance", "temperature", "weather", "wind", "wind_speed", "stadium", "bowl_name", "game_of_week", "game_type", "home_box", "away_box",
-		"first_snapshot", "last_snapshot"}, []string{"branch_id", "season_index", "game_row"}, games, "first_snapshot"); err != nil {
+	lookup := func(row int) (uuid.UUID, bool) { id, ok := in.persons[row]; return id, ok }
+	if err := writeGames(ctx, tx, b, sid, snap.Games, lookup); err != nil {
 		return err
 	}
-	if err := upsert(ctx, tx, "scoring_play", []string{"branch_id", "season_index", "game_row", "seq", "quarter", "clock_sec", "home_score", "away_score",
-		"home_prev", "away_prev", "conversion", "scoring_team", "participants", "snapshot_id"}, []string{"branch_id", "season_index", "game_row", "seq"}, plays); err != nil {
+	if err := dropVanishedGames(ctx, tx, b, season, snap.Games); err != nil {
 		return err
 	}
 
 	// Stat lines: every column the game records, per category.
-	var pgs [][]any
-	for _, l := range snap.PlayerGameStats {
-		id, ok := person(l.PlayerRow)
-		if !ok {
-			continue
-		}
-		pgs = append(pgs, []any{b, season, l.GameRow, id, l.TeamID, l.Category, js(l.Stats), sid, l.SourceRow})
-	}
-	if err := upsert(ctx, tx, "player_game_stat", []string{"branch_id", "season_index", "game_row", "person_id", "team_id", "category", "stats", "snapshot_id", "source_row"},
-		[]string{"branch_id", "season_index", "game_row", "person_id", "category"}, pgs); err != nil {
+	if err := writeGameLines(ctx, tx, b, season, sid, snap.PlayerGameStats, person); err != nil {
 		return err
 	}
 	var pss [][]any
@@ -736,9 +702,13 @@ func (in *ingest) write(ctx context.Context) error {
 		[]string{"branch_id", "season_index", "name", "champ_game", "divisions", "snapshot_id"}, confs); err != nil {
 		return err
 	}
+	cfp, err := playoffGames(ctx, tx, b)
+	if err != nil {
+		return err
+	}
 	var hist [][]any
 	for _, h := range snap.TeamHistory {
-		post := h.Postseason
+		post := markPlayoffs(h, cfp, snap.Season.Year-snap.Season.SeasonIndex)
 		if post == nil {
 			post = []extract.PostseasonResult{}
 		}
@@ -875,4 +845,134 @@ func (in *ingest) write(ctx context.Context) error {
 		return in.flag(ctx, "unmapped_rows", map[string]any{"count": unmapped})
 	}
 	return nil
+}
+
+// dropVanishedGames deletes this season's unplayed games that the snapshot
+// no longer has. Placeholder games come and go before kickoff: the stock CFP
+// bracket is filled in at the end of the regular season, and a playoff mod
+// can then empty those rows and schedule its own games elsewhere. Played
+// games are history and never removed here, nor games an article is about.
+func dropVanishedGames(ctx context.Context, tx pgx.Tx, branch, season int, games []extract.Game) error {
+	keep := []int32{}
+	for _, g := range games {
+		if g.SeasonIndex == season {
+			keep = append(keep, int32(g.Row))
+		}
+	}
+	if len(keep) == 0 {
+		return nil // no schedule in this save: nothing to compare against
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM game g WHERE g.branch_id = $1 AND g.season_index = $2 AND NOT g.played
+		AND NOT (g.game_row = ANY($3::int[]))
+		AND NOT EXISTS (SELECT 1 FROM article a WHERE a.season_index = g.season_index AND a.game_row = g.game_row)
+		AND NOT EXISTS (SELECT 1 FROM player_game_stat s WHERE s.branch_id = g.branch_id AND s.season_index = g.season_index AND s.game_row = g.game_row)`,
+		branch, season, keep)
+	return err
+}
+
+// cfpKey is one team's game in one postseason week.
+type cfpKey struct{ season, week, team int }
+
+// playoffGames lists the branch's played CFP games by team and week.
+func playoffGames(ctx context.Context, tx pgx.Tx, branch int) (map[cfpKey]bool, error) {
+	rows, err := tx.Query(ctx, `SELECT season_index, week, home_team, away_team FROM game
+		WHERE branch_id = $1 AND played AND game_type IN ('playoff', 'national_championship')`, branch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[cfpKey]bool{}
+	for rows.Next() {
+		var season, week, home, away int
+		if err := rows.Scan(&season, &week, &home, &away); err != nil {
+			return nil, err
+		}
+		out[cfpKey{season, week, home}] = true
+		out[cfpKey{season, week, away}] = true
+	}
+	return out, rows.Err()
+}
+
+// cfpRoundByWeek names the CFP round played in each postseason week.
+var cfpRoundByWeek = map[int]string{17: "CFP First Round", 18: "CFP Quarterfinal", 19: "CFP Semifinal", 20: "National Championship"}
+
+// markPlayoffs corrects a season's postseason from the games we recorded.
+// The game's history names each result only by its bowl, and a playoff mod
+// can host CFP rounds at ordinary bowls (the Fenway Bowl as a first-round
+// site), which then read as plain bowl games. A recorded CFP game for the
+// team in that week settles it; the entry keeps its bowl as the host site.
+// yearOffset maps calendar year to season index.
+func markPlayoffs(h extract.TeamHistoryYear, cfp map[cfpKey]bool, yearOffset int) []extract.PostseasonResult {
+	if len(h.Postseason) == 0 {
+		return h.Postseason
+	}
+	out := make([]extract.PostseasonResult, len(h.Postseason))
+	copy(out, h.Postseason)
+	for i, p := range out {
+		if p.Playoff || p.Week == 0 {
+			continue
+		}
+		if cfp[cfpKey{h.Year - yearOffset, p.Week, h.TeamID}] {
+			out[i].Playoff, out[i].Round = true, cfpRoundByWeek[p.Week]
+		}
+	}
+	return out
+}
+
+var (
+	gameWriteCols = []string{"branch_id", "season_index", "game_row", "week", "week_type", "status", "played", "home_team", "away_team",
+		"home_score", "away_score", "home_quarters", "away_quarters", "home_ot", "away_ot", "overtime", "simmed", "month", "day", "day_of_week", "time_of_day",
+		"network", "attendance", "temperature", "weather", "wind", "wind_speed", "stadium", "bowl_name", "game_of_week", "game_type", "home_box", "away_box",
+		"first_snapshot", "last_snapshot"}
+	gameKey      = []string{"branch_id", "season_index", "game_row"}
+	playCols     = []string{"branch_id", "season_index", "game_row", "seq", "quarter", "clock_sec", "home_score", "away_score", "home_prev", "away_prev", "conversion", "scoring_team", "participants", "snapshot_id"}
+	playKey      = []string{"branch_id", "season_index", "game_row", "seq"}
+	gameLineCols = []string{"branch_id", "season_index", "game_row", "person_id", "team_id", "category", "stats", "snapshot_id", "source_row"}
+	gameLineKey  = []string{"branch_id", "season_index", "game_row", "person_id", "category"}
+)
+
+// writeGames upserts games with their box scores and scoring summaries.
+// person maps a scorer's Player row to a person; unmapped scorers keep
+// their stats without one.
+func writeGames(ctx context.Context, tx pgx.Tx, b, sid int, list []extract.Game, person func(int) (uuid.UUID, bool)) error {
+	var games, plays [][]any
+	for _, g := range list {
+		var hb, ab []byte
+		if g.HomeBox != nil {
+			hb, ab = js(g.HomeBox), js(g.AwayBox)
+		}
+		games = append(games, []any{b, g.SeasonIndex, g.Row, g.Week, g.WeekType, g.Status, g.Played, g.HomeTeamID, g.AwayTeamID, g.HomeScore, g.AwayScore,
+			i32s(g.HomeQuarters), i32s(g.AwayQuarters), g.HomeOT, g.AwayOT, g.Overtime, g.Simmed, g.Month, g.Day, g.DayOfWeek, g.TimeOfDay, g.Network,
+			g.Attendance, g.Temperature, g.Weather, g.Wind, g.WindSpeed, g.Stadium, g.BowlName, g.GameOfWeek, g.GameType, hb, ab, sid, sid})
+		for _, p := range g.ScoringPlays {
+			parts := []map[string]any{}
+			for _, sc := range p.Participants {
+				m := map[string]any{"stats": sc.Stats}
+				if id, ok := person(sc.PlayerRow); ok {
+					m["personId"] = id
+				}
+				parts = append(parts, m)
+			}
+			plays = append(plays, []any{b, g.SeasonIndex, g.Row, p.Seq, p.Quarter, p.ClockSec, p.HomeScore, p.AwayScore, p.HomePrev, p.AwayPrev,
+				p.Conversion, p.ScoringTeam, js(parts), sid})
+		}
+	}
+	if err := upsert(ctx, tx, "game", gameWriteCols, gameKey, games, "first_snapshot"); err != nil {
+		return err
+	}
+	return upsert(ctx, tx, "scoring_play", playCols, playKey, plays)
+}
+
+// writeGameLines upserts player game lines; lines whose player has no
+// person are skipped.
+func writeGameLines(ctx context.Context, tx pgx.Tx, b, season, sid int, lines []extract.PlayerGameStat, person func(int) (uuid.UUID, bool)) error {
+	var pgs [][]any
+	for _, l := range lines {
+		id, ok := person(l.PlayerRow)
+		if !ok {
+			continue
+		}
+		pgs = append(pgs, []any{b, season, l.GameRow, id, l.TeamID, l.Category, js(l.Stats), sid, l.SourceRow})
+	}
+	return upsert(ctx, tx, "player_game_stat", gameLineCols, gameLineKey, pgs)
 }

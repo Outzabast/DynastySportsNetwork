@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/leaguelines/cfb-dynasty/dynasty"
@@ -40,8 +41,15 @@ func main() {
 	}
 	enc := json.NewEncoder(os.Stdout)
 	for _, name := range strings.Split(*tables, ",") {
-		t, ok := f.PrimaryTableByName(name)
-		if !ok {
+		// "#<id>" picks a table by ID, for names the save uses more than once.
+		var t *dynasty.Table
+		var ok bool
+		if id, err := strconv.Atoi(strings.TrimPrefix(name, "#")); err == nil && strings.HasPrefix(name, "#") {
+			t, ok = f.GetTableByID(uint32(id))
+		} else {
+			t, ok = f.PrimaryTableByName(name)
+		}
+		if !ok || t == nil {
 			fmt.Println("missing", name)
 			continue
 		}

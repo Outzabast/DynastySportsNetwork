@@ -164,6 +164,32 @@ func (x *extractor) bowlInfo(ref *dynasty.RecordReference) (name string, playoff
 	return strF(r, "Name"), boolF(r, "IsPlayoffBowl"), true
 }
 
+// playoffName names a CFP game by its round. The stock game's CFP bowls are
+// already named for the round ("CFP Quarterfinal"); a mod that hosts rounds
+// at named bowls (the Rose Bowl, the Fenway Bowl) gets the round first and
+// the host bowl after it, so every CFP game still reads as one.
+func playoffName(bowl, weekType string) string {
+	if strings.HasPrefix(bowl, "CFP") || strings.Contains(bowl, "National Championship") {
+		return bowl
+	}
+	round, ok := cfpRounds[weekType]
+	if !ok {
+		round = "CFP"
+	}
+	if bowl == "" {
+		return round
+	}
+	return round + " (" + bowl + ")"
+}
+
+// cfpRounds maps a postseason week to its CFP round.
+var cfpRounds = map[string]string{
+	"BowlSeason1":          "CFP First Round",
+	"BowlSeason2":          "CFP Quarterfinal",
+	"BowlSeason3":          "CFP Semifinal",
+	"NationalChampionship": "National Championship",
+}
+
 // gameType classifies one game. confOf maps team id to its conference.
 func gameType(weekType string, week, confChampWeek int, home, away int, confOf map[int]string, bowl string, hasBowl, playoff bool) string {
 	switch {
@@ -223,6 +249,8 @@ func (x *extractor) teamHistory(snap *Snapshot) {
 		{"SemiFinalsBowlGameResult", "SemiFinalsBowlPresentationId", "CFP Semifinal"},
 		{"NationalBowlGameResult", "NationalBowlPresentationId", "National Championship"},
 	}
+	// The postseason week each slot is played in (SeasonGame.SeasonWeek).
+	postseasonWeeks := [4]int{17, 18, 19, 20}
 	for _, r := range tt.Records {
 		id, ok := x.teamIDByRow[r.Index]
 		if !ok {
@@ -242,13 +270,13 @@ func (x *extractor) teamHistory(snap *Snapshot) {
 			if y.Year == 0 || (y.Wins+y.Losses+y.Ties == 0 && y.CoachName == "") {
 				continue
 			}
-			for _, s := range slots {
+			for i, s := range slots {
 				res := strF(h, s[0])
 				if res != "Win" && res != "Loss" {
 					continue
 				}
 				b := bowls[intF(h, s[1])]
-				p := PostseasonResult{Bowl: b.name, Playoff: b.playoff, Won: res == "Win"}
+				p := PostseasonResult{Bowl: b.name, Playoff: b.playoff, Won: res == "Win", Week: postseasonWeeks[i]}
 				if p.Playoff {
 					p.Round = s[2]
 				}

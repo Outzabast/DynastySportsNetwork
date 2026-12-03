@@ -91,6 +91,10 @@ type PostseasonResult struct {
 	Playoff bool   `json:"playoff"`
 	Round   string `json:"round"` // CFP round when Playoff
 	Won     bool   `json:"won"`
+	// Week is the postseason week the slot is played in (17-20). Mods can
+	// host CFP rounds at ordinary bowls, so the bowl alone can't say whether
+	// it was a playoff game; ingest checks the recorded game for that week.
+	Week int `json:"week,omitempty"`
 }
 
 // Season is the save's position on the dynasty calendar.

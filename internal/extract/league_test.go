@@ -33,6 +33,27 @@ func TestGameType(t *testing.T) {
 	}
 }
 
+// The AIO Dynasty mod hosts CFP rounds at named bowls; the stock game's CFP
+// bowls are already named for the round.
+func TestPlayoffName(t *testing.T) {
+	cases := []struct{ bowl, weekType, want string }{
+		{"CFP Quarterfinal", "BowlSeason2", "CFP Quarterfinal"},
+		{"National Championship", "NationalChampionship", "National Championship"},
+		{"Fenway Bowl", "BowlSeason1", "CFP First Round (Fenway Bowl)"},
+		{"Rose Bowl", "BowlSeason2", "CFP Quarterfinal (Rose Bowl)"},
+		{"Sugar Bowl", "BowlSeason3", "CFP Semifinal (Sugar Bowl)"},
+		{"", "BowlSeason3", "CFP Semifinal"},
+	}
+	for _, c := range cases {
+		if got := playoffName(c.bowl, c.weekType); got != c.want {
+			t.Errorf("playoffName(%q, %q) = %q, want %q", c.bowl, c.weekType, got, c.want)
+		}
+		if !strings.HasPrefix(c.want, "CFP") && !strings.Contains(c.want, "National Championship") {
+			t.Errorf("%q would not read as a CFP game", c.want)
+		}
+	}
+}
+
 // Every save fixture: title games are intra-conference, divisions cover the
 // split conferences, CFP games are named CFP rounds, and the game's own
 // season history resolves bowls by name.

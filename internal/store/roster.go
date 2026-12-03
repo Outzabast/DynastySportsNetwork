@@ -59,27 +59,8 @@ func (s *Store) BackfillRosterSpots(ctx context.Context, snapshotID int, snap *e
 	if err := s.DB.QueryRow(ctx, `SELECT branch_id FROM snapshot WHERE id = $1`, snapshotID).Scan(&branch); err != nil {
 		return 0, 0, fmt.Errorf("snapshot %d: %w", snapshotID, err)
 	}
-	rows, err := s.DB.Query(ctx, `SELECT player_row, person_id FROM person_alias
-		WHERE branch_id = $1 AND first_snapshot <= $2 AND last_snapshot >= $2`, branch, snapshotID)
+	byRow, ambiguous, err := s.aliasesAt(ctx, branch, snapshotID)
 	if err != nil {
-		return 0, 0, err
-	}
-	byRow := map[int]uuid.UUID{}
-	ambiguous := map[int]bool{}
-	for rows.Next() {
-		var row int
-		var id uuid.UUID
-		if err := rows.Scan(&row, &id); err != nil {
-			rows.Close()
-			return 0, 0, err
-		}
-		if prev, dup := byRow[row]; dup && prev != id {
-			ambiguous[row] = true
-		}
-		byRow[row] = id
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return 0, 0, err
 	}
 	person := func(row int) (uuid.UUID, bool) {
@@ -119,4 +100,29 @@ func (s *Store) BackfillRosterSpots(ctx context.Context, snapshotID int, snap *e
 		return 0, 0, err
 	}
 	return len(spots), skipped, tx.Commit(ctx)
+}
+
+// aliasesAt maps Player rows to people through the identity aliases valid
+// at a snapshot. A row two people claim there is reported as ambiguous.
+func (s *Store) aliasesAt(ctx context.Context, branch, snapshotID int) (map[int]uuid.UUID, map[int]bool, error) {
+	rows, err := s.DB.Query(ctx, `SELECT player_row, person_id FROM person_alias
+		WHERE branch_id = $1 AND first_snapshot <= $2 AND last_snapshot >= $2`, branch, snapshotID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	byRow := map[int]uuid.UUID{}
+	ambiguous := map[int]bool{}
+	for rows.Next() {
+		var row int
+		var id uuid.UUID
+		if err := rows.Scan(&row, &id); err != nil {
+			return nil, nil, err
+		}
+		if prev, dup := byRow[row]; dup && prev != id {
+			ambiguous[row] = true
+		}
+		byRow[row] = id
+	}
+	return byRow, ambiguous, rows.Err()
 }

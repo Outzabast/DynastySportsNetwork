@@ -69,3 +69,28 @@ func TestSameOwner(t *testing.T) {
 		t.Fatal("different asset name must split")
 	}
 }
+
+// A first-round CFP game hosted at an ordinary bowl (the AIO Dynasty mod)
+// reads as a plain bowl in the game's history; the recorded game fixes it.
+func TestMarkPlayoffs(t *testing.T) {
+	h := extract.TeamHistoryYear{TeamID: 101, Year: 2038, Postseason: []extract.PostseasonResult{
+		{Bowl: "Fenway Bowl", Won: true, Week: 17},
+		{Bowl: "Rose Bowl", Playoff: true, Round: "CFP Quarterfinal", Week: 18},
+	}}
+	cfp := map[cfpKey]bool{{12, 17, 101}: true}
+	got := markPlayoffs(h, cfp, 2026)
+	if !got[0].Playoff || got[0].Round != "CFP First Round" || got[0].Bowl != "Fenway Bowl" || !got[0].Won {
+		t.Fatalf("first round not marked: %+v", got[0])
+	}
+	if got[1].Bowl != "Rose Bowl" || got[1].Round != "CFP Quarterfinal" {
+		t.Fatalf("stock CFP entry changed: %+v", got[1])
+	}
+	if h.Postseason[0].Playoff {
+		t.Fatal("input history modified")
+	}
+	// The same bowl in a season with no recorded CFP game stays a bowl.
+	h.Year = 2036
+	if got := markPlayoffs(h, cfp, 2026); got[0].Playoff {
+		t.Fatalf("ordinary bowl marked playoff: %+v", got[0])
+	}
+}

@@ -103,10 +103,44 @@ type extractor struct {
 	tables map[string]*dynasty.Table
 
 	teamIDByRow map[int]int
-	seasonGame  uint32
+	gameTables  []gameTable // every SeasonGame table, primary first
 	statByID    map[uint32]statTable
 	players     *dynasty.Table
 	wanted      map[int]bool // player rows referenced by anything we keep
+}
+
+// gameTable is one SeasonGame table. Mods that restructure the playoff (the
+// AIO Dynasty mod) put each CFP game in its own one-row SeasonGame table,
+// pointing at its own one-row BowlGame table, instead of the primary table.
+type gameTable struct {
+	t       *dynasty.Table
+	primary bool
+}
+
+// extraGameRowBase spaces out keys for games outside the primary SeasonGame
+// table: tableID*extraGameRowBase + row. The primary table's rows (under a
+// thousand) keep their own index, so existing keys and URLs are unchanged.
+const extraGameRowBase = 1000
+
+// IsExtraGameRow reports whether a game row key came from a SeasonGame table
+// other than the primary one (a playoff mod's CFP games).
+func IsExtraGameRow(row int) bool { return row >= extraGameRowBase }
+
+// gameKey is the game row key for a SeasonGame row in table tableID.
+func (x *extractor) gameKey(tableID uint32, row int) (int, bool) {
+	for _, gt := range x.gameTables {
+		if gt.t.Header.TableID != tableID {
+			continue
+		}
+		if gt.primary {
+			return row, true
+		}
+		if row < 0 || row >= extraGameRowBase {
+			return 0, false
+		}
+		return int(tableID)*extraGameRowBase + row, true
+	}
+	return 0, false
 }
 
 type statTable struct {
@@ -234,7 +268,15 @@ func (x *extractor) run(snap *Snapshot) error {
 		return fmt.Errorf("save has no Player table")
 	}
 	if sg := x.table("SeasonGame"); sg != nil {
-		x.seasonGame = sg.Header.TableID
+		x.gameTables = append(x.gameTables, gameTable{sg, true})
+		for _, h := range x.f.Tables() {
+			if h.Name() != "SeasonGame" || h.Header.IsArray || h.Header.TableID == sg.Header.TableID {
+				continue
+			}
+			if t, ok := x.f.GetTableByID(h.Header.TableID); ok && t != nil && t.ReadRecords() == nil {
+				x.gameTables = append(x.gameTables, gameTable{t, false})
+			}
+		}
 	}
 	x.statByID = map[uint32]statTable{}
 	for name, sc := range statTables {
@@ -383,10 +425,6 @@ func (x *extractor) teamIDFromRef(ref *dynasty.RecordReference) int {
 }
 
 func (x *extractor) games(snap *Snapshot) {
-	sg := x.table("SeasonGame")
-	if sg == nil {
-		return
-	}
 	expByRow := map[int]dynasty.GameExport{}
 	for _, g := range x.exp.Games {
 		expByRow[int(g.ID)] = g
@@ -396,82 +434,100 @@ func (x *extractor) games(snap *Snapshot) {
 	for _, t := range snap.Teams {
 		confOf[t.ID] = t.Conference
 	}
-	for _, r := range sg.Records {
-		home, away := x.teamIDFromRef(refF(r, "HomeTeam")), x.teamIDFromRef(refF(r, "AwayTeam"))
-		if refF(r, "HomeTeam") == nil && refF(r, "AwayTeam") == nil {
-			continue
-		}
-		status := strF(r, "GameStatus")
-		e := expByRow[r.Index]
-		g := Game{
-			Row: r.Index, SeasonIndex: intF(r, "SeasonYear"), Week: intF(r, "SeasonWeek"), WeekType: strF(r, "SeasonWeekType"),
-			Status: status, Played: status == "HomeWon" || status == "AwayWon" || status == "Tie",
-			HomeTeamID: home, AwayTeamID: away,
-			HomeScore: intF(r, "HomeScore"), AwayScore: intF(r, "AwayScore"),
-			HomeOT: intF(r, "HomeScoreOT"), AwayOT: intF(r, "AwayScoreOT"), Overtime: boolF(r, "IsOvertimeGame"),
-			Simmed: boolF(r, "IsSimmed"), Month: intF(r, "GameDateMonth"), Day: intF(r, "GameDateDay"),
-			DayOfWeek: strF(r, "DayOfWeek"), TimeOfDay: intF(r, "TimeOfDay"), Network: strF(r, "BroadcastNetwork"),
-			Attendance: intF(r, "Attendance"), Temperature: intF(r, "Temperature"), Weather: strF(r, "Weather"),
-			Wind: strF(r, "Wind"), WindSpeed: intF(r, "WindSpeed"), Stadium: e.StadiumName, BowlName: e.BowlGameName,
-			GameOfWeek: boolF(r, "IsGameOfTheWeek"), Rematch: boolF(r, "IsRematch"),
-		}
-		if refF(r, "BowlGame") == nil && g.WeekType == "RegularSeason" {
-			g.BowlName = ""
-		}
-		bowl, playoff, hasBowl := x.bowlInfo(refF(r, "BowlGame"))
-		if hasBowl && bowl != "" {
-			g.BowlName = bowl
-		}
-		g.GameType = gameType(g.WeekType, g.Week, snap.Season.ConfChampWeek, home, away, confOf, g.BowlName, hasBowl && bowl != "", playoff)
-		for q := 1; q <= 4; q++ {
-			g.HomeQuarters = append(g.HomeQuarters, intF(r, fmt.Sprintf("HomeScoreQuarter%d", q)))
-			g.AwayQuarters = append(g.AwayQuarters, intF(r, fmt.Sprintf("AwayScoreQuarter%d", q)))
-		}
-		if g.Played {
-			if ref := refF(r, "HomeTeamStatCache"); ref != nil {
-				if row, ok := x.f.RecordByReference("TeamStats", ref); ok {
-					g.HomeBox = statsOf(row)
-				}
+	for _, gt := range x.gameTables {
+		for _, r := range gt.t.Records {
+			home, away := x.teamIDFromRef(refF(r, "HomeTeam")), x.teamIDFromRef(refF(r, "AwayTeam"))
+			if refF(r, "HomeTeam") == nil && refF(r, "AwayTeam") == nil {
+				continue
 			}
-			if ref := refF(r, "AwayTeamStatCache"); ref != nil {
-				if row, ok := x.f.RecordByReference("TeamStats", ref); ok {
-					g.AwayBox = statsOf(row)
-				}
-			}
-		}
-		// Scoring summary: only present while the game's week is current.
-		for i, pref := range x.arrayRefs(refF(r, "ScoringSummaries")) {
-			p, ok := x.f.RecordByReference("ScoringSummary", &pref)
+			key, ok := x.gameKey(gt.t.Header.TableID, r.Index)
 			if !ok {
 				continue
 			}
-			sp := ScoringPlay{
-				Seq: i, Quarter: intF(p, "Quarter"), ClockSec: intF(p, "TimeStampInSec"),
-				HomeScore: intF(p, "HomeCurrentScore"), AwayScore: intF(p, "AwayCurrentScore"),
-				HomePrev: intF(p, "HomePreviousScore"), AwayPrev: intF(p, "AwayPreviousScore"),
-				Conversion: strF(p, "Conversion"),
+			// Extra tables keep last season's games until they are reused.
+			// Only bowl games: other one-row tables hold scratch games (a
+			// week-0 user-team row pointing at a non-team table).
+			if !gt.primary && (intF(r, "SeasonYear") != snap.Season.SeasonIndex || refF(r, "BowlGame") == nil) {
+				continue
 			}
-			field := "HomePlayerSnapshots"
-			sp.ScoringTeam = "home"
-			if sp.AwayScore > sp.AwayPrev {
-				field, sp.ScoringTeam = "AwayPlayerSnapshots", "away"
+			status := strF(r, "GameStatus")
+			var e dynasty.GameExport // the parser exports the primary table only
+			if gt.primary {
+				e = expByRow[r.Index]
 			}
-			for _, sref := range x.arrayRefs(refF(p, field)) {
-				sr, ok := x.row(snapT, int(sref.RowNumber))
+			g := Game{
+				Row: key, SeasonIndex: intF(r, "SeasonYear"), Week: intF(r, "SeasonWeek"), WeekType: strF(r, "SeasonWeekType"),
+				Status: status, Played: status == "HomeWon" || status == "AwayWon" || status == "Tie",
+				HomeTeamID: home, AwayTeamID: away,
+				HomeScore: intF(r, "HomeScore"), AwayScore: intF(r, "AwayScore"),
+				HomeOT: intF(r, "HomeScoreOT"), AwayOT: intF(r, "AwayScoreOT"), Overtime: boolF(r, "IsOvertimeGame"),
+				Simmed: boolF(r, "IsSimmed"), Month: intF(r, "GameDateMonth"), Day: intF(r, "GameDateDay"),
+				DayOfWeek: strF(r, "DayOfWeek"), TimeOfDay: intF(r, "TimeOfDay"), Network: strF(r, "BroadcastNetwork"),
+				Attendance: intF(r, "Attendance"), Temperature: intF(r, "Temperature"), Weather: strF(r, "Weather"),
+				Wind: strF(r, "Wind"), WindSpeed: intF(r, "WindSpeed"), Stadium: e.StadiumName, BowlName: e.BowlGameName,
+				GameOfWeek: boolF(r, "IsGameOfTheWeek"), Rematch: boolF(r, "IsRematch"),
+			}
+			if refF(r, "BowlGame") == nil && g.WeekType == "RegularSeason" {
+				g.BowlName = ""
+			}
+			bowl, playoff, hasBowl := x.bowlInfo(refF(r, "BowlGame"))
+			if hasBowl && playoff {
+				bowl = playoffName(bowl, g.WeekType)
+			}
+			if hasBowl && bowl != "" {
+				g.BowlName = bowl
+			}
+			g.GameType = gameType(g.WeekType, g.Week, snap.Season.ConfChampWeek, home, away, confOf, g.BowlName, hasBowl && bowl != "", playoff)
+			for q := 1; q <= 4; q++ {
+				g.HomeQuarters = append(g.HomeQuarters, intF(r, fmt.Sprintf("HomeScoreQuarter%d", q)))
+				g.AwayQuarters = append(g.AwayQuarters, intF(r, fmt.Sprintf("AwayScoreQuarter%d", q)))
+			}
+			if g.Played {
+				if ref := refF(r, "HomeTeamStatCache"); ref != nil {
+					if row, ok := x.f.RecordByReference("TeamStats", ref); ok {
+						g.HomeBox = statsOf(row)
+					}
+				}
+				if ref := refF(r, "AwayTeamStatCache"); ref != nil {
+					if row, ok := x.f.RecordByReference("TeamStats", ref); ok {
+						g.AwayBox = statsOf(row)
+					}
+				}
+			}
+			// Scoring summary: only present while the game's week is current.
+			for i, pref := range x.arrayRefs(refF(r, "ScoringSummaries")) {
+				p, ok := x.f.RecordByReference("ScoringSummary", &pref)
 				if !ok {
 					continue
 				}
-				pr := refF(sr, "PlayerRef")
-				if pr == nil {
-					continue
+				sp := ScoringPlay{
+					Seq: i, Quarter: intF(p, "Quarter"), ClockSec: intF(p, "TimeStampInSec"),
+					HomeScore: intF(p, "HomeCurrentScore"), AwayScore: intF(p, "AwayCurrentScore"),
+					HomePrev: intF(p, "HomePreviousScore"), AwayPrev: intF(p, "AwayPreviousScore"),
+					Conversion: strF(p, "Conversion"),
 				}
-				x.wanted[int(pr.RowNumber)] = true
-				st := statsOf(sr)
-				sp.Participants = append(sp.Participants, Scorer{PlayerRow: int(pr.RowNumber), Stats: st})
+				field := "HomePlayerSnapshots"
+				sp.ScoringTeam = "home"
+				if sp.AwayScore > sp.AwayPrev {
+					field, sp.ScoringTeam = "AwayPlayerSnapshots", "away"
+				}
+				for _, sref := range x.arrayRefs(refF(p, field)) {
+					sr, ok := x.row(snapT, int(sref.RowNumber))
+					if !ok {
+						continue
+					}
+					pr := refF(sr, "PlayerRef")
+					if pr == nil {
+						continue
+					}
+					x.wanted[int(pr.RowNumber)] = true
+					st := statsOf(sr)
+					sp.Participants = append(sp.Participants, Scorer{PlayerRow: int(pr.RowNumber), Stats: st})
+				}
+				g.ScoringPlays = append(g.ScoringPlays, sp)
 			}
-			g.ScoringPlays = append(g.ScoringPlays, sp)
+			snap.Games = append(snap.Games, g)
 		}
-		snap.Games = append(snap.Games, g)
 	}
 }
 
@@ -512,10 +568,14 @@ func (x *extractor) playerStats(snap *Snapshot) {
 			gameRow := forceGame
 			if gameRow < 0 {
 				gref := refF(row, "SeasonGame")
-				if gref == nil || gref.TableID != x.seasonGame {
-					return // stale row from another season
+				if gref == nil {
+					return
 				}
-				gameRow = int(gref.RowNumber)
+				k, ok := x.gameKey(gref.TableID, int(gref.RowNumber))
+				if !ok {
+					return // not a SeasonGame row
+				}
+				gameRow = k // games outside this season are not in gameTeams
 			}
 			teams, ok := gameTeams[gameRow]
 			if !ok {
@@ -557,24 +617,30 @@ func (x *extractor) playerStats(snap *Snapshot) {
 	// game publishes them to each player's GameStats[] array at the next
 	// advance. Capture them now: like the scoring summary, they exist only
 	// during the game's week.
-	if sg, unpub := x.table("SeasonGame"), x.table("UnpublishedGameStats"); sg != nil && unpub != nil {
-		for _, g := range sg.Records {
-			if boolF(g, "HasBeenPublished") {
-				continue // lines already live in players' GameStats[]; the cache may be stale
-			}
-			for i, side := range []string{"HomePlayerStatCache", "AwayPlayerStatCache"} {
-				team := gameTeams[g.Index][i]
-				for _, ref := range x.arrayRefs(refF(g, side)) {
-					u, ok := x.row(unpub, int(ref.RowNumber))
-					if !ok {
-						continue
-					}
-					sref, pref := refF(u, "GameStats"), refF(u, "Player")
-					if sref == nil || pref == nil {
-						continue
-					}
-					if pr, ok := x.row(x.players, int(pref.RowNumber)); ok {
-						recordAt(pr, *sref, g.Index, team)
+	if unpub := x.table("UnpublishedGameStats"); unpub != nil {
+		for _, gt := range x.gameTables {
+			for _, g := range gt.t.Records {
+				if boolF(g, "HasBeenPublished") {
+					continue // lines already live in players' GameStats[]; the cache may be stale
+				}
+				key, ok := x.gameKey(gt.t.Header.TableID, g.Index)
+				if _, live := gameTeams[key]; !ok || !live {
+					continue // not a game of this snapshot
+				}
+				for i, side := range []string{"HomePlayerStatCache", "AwayPlayerStatCache"} {
+					team := gameTeams[key][i]
+					for _, ref := range x.arrayRefs(refF(g, side)) {
+						u, ok := x.row(unpub, int(ref.RowNumber))
+						if !ok {
+							continue
+						}
+						sref, pref := refF(u, "GameStats"), refF(u, "Player")
+						if sref == nil || pref == nil {
+							continue
+						}
+						if pr, ok := x.row(x.players, int(pref.RowNumber)); ok {
+							recordAt(pr, *sref, key, team)
+						}
 					}
 				}
 			}

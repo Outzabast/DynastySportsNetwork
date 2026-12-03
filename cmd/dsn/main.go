@@ -19,7 +19,8 @@ commands:
   prune-archive        delete superseded saves (older saves of the same week) from the archive
   backfill-rosters     record past seasons' full rosters from the archive
   repair-season-conferences  fix seasons recorded with next season's conferences
-  backfill-draft-awards  record past NFL draft picks and weekly award seasons from the archive`)
+  backfill-draft-awards  record past NFL draft picks and weekly award seasons from the archive
+  backfill-games       record a season's playoff-mod CFP games from the archive`)
 }
 
 func main() {
@@ -49,6 +50,8 @@ func main() {
 		err = runRepairSeasonConferences(args)
 	case "backfill-draft-awards":
 		err = runBackfillDraftAwards(args)
+	case "backfill-games":
+		err = runBackfillGames(args)
 	case "extract":
 		err = runExtract(args)
 	default:
